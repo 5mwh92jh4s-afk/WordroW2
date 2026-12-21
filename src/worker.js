@@ -19,30 +19,36 @@ export default {
     return res;
   }
 };
-const VERSION = 'v4';
+const VERSION = 'v5';
 
-// Tried in order. A model that is missing or slow is skipped; the whole AI step
-// stays under AI_BUDGET so the browser (35 s timeout) always gets an answer.
-const CF_MODELS = [
-  ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', 12000],
-  ['@cf/meta/llama-3.1-8b-instruct-fast', 7000],
-  ['@cf/meta/llama-3.1-8b-instruct', 7000]
-];
-const AI_BUDGET = 26000;
-
-function withTimeout(promise, ms) {
-  let t;
-  return Promise.race([
-    promise,
-    new Promise((_, rej) => { t = setTimeout(() => rej(new Error('timeout after ' + ms + ' ms')), ms); })
-  ]).finally(() => clearTimeout(t));
-}
+/* ===================== AI judge =====================
+   Every provider is asked at the same time and the first reply that contains
+   the JSON we need wins, so one slow or broken provider never holds things up.
+   The whole step is capped at AI_BUDGET; after that the browser uses its
+   built-in scorer. */
+const AI_BUDGET = 12000;
 
 function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
     status,
     headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
   });
+}
+
+// First complete JSON object in a model reply (handles ```json fences and chatter).
+function grabJSON(txt) {
+  txt = String(txt || '');
+  for (let i = txt.indexOf('{'); i >= 0; i = txt.indexOf('{', i + 1)) {
+    let d = 0, q = false, e = false;
+    for (let j = i; j < txt.length; j++) {
+      const c = txt[j];
+      if (q) { if (e) e = false; else if (c === '\\') e = true; else if (c === '"') q = false; continue; }
+      if (c === '"') q = true;
+      else if (c === '{') d++;
+      else if (c === '}' && --d === 0) { try { return JSON.parse(txt.slice(i, j + 1)); } catch { } break; }
+    }
+  }
+  return null;
 }
 
 // Workers AI replies come in a few shapes depending on the model.
@@ -55,42 +61,66 @@ function replyText(out) {
   return '';
 }
 
-async function runAI(env, messages, errors) {
-  const started = Date.now();
-  if (!env.AI) errors.push('Workers AI binding "AI" is missing (check wrangler.jsonc "ai" and redeploy)');
-  else {
-    for (const [model, ms] of CF_MODELS) {
-      const left = AI_BUDGET - (Date.now() - started);
-      if (left < 2500) break;
-      try {
-        const out = await withTimeout(env.AI.run(model, { messages, max_tokens: 400, temperature: 0.6 }), Math.min(ms, left));
-        const text = replyText(out);
-        if (text.includes('{')) return { content: text, via: model };
-        errors.push(model + ': reply had no JSON');
-      } catch (e) {
-        errors.push(model + ': ' + (e && e.message || e));
-      }
+// Accept a reply only if it has what the game asked for.
+function usable(text, expect) {
+  const o = grabJSON(text);
+  if (!o || typeof o !== 'object') throw new Error('no JSON in reply');
+  if (expect && Number.isInteger(expect.scores)) {
+    if (!Array.isArray(o.scores) || o.scores.length !== expect.scores || o.scores.some(x => !isFinite(+x))) throw new Error('wrong scores');
+  }
+  if (expect && typeof expect.key === 'string' && !(expect.key in o)) throw new Error('missing ' + expect.key);
+  return JSON.stringify(o);
+}
+
+async function getJSON(url, init, signal) {
+  const r = await fetch(url, { ...init, signal });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
+
+function providers(env, messages, signal) {
+  const list = [];
+  if (env.AI) {
+    for (const model of ['@cf/meta/llama-3.1-8b-instruct-fast', '@cf/meta/llama-3.3-70b-instruct-fp8-fast']) {
+      list.push([model, async () => replyText(await env.AI.run(model, { messages, max_tokens: 300, temperature: 0.6 }))]);
     }
   }
-  // Backup provider, only if there is still time left.
-  const left = AI_BUDGET - (Date.now() - started);
-  if (left >= 2500) {
-    try {
-      const r = await withTimeout(fetch('https://text.pollinations.ai/openai', {
+  if (env.POLLINATIONS_KEY) {
+    list.push(['pollinations', async () => {
+      const j = await getJSON('https://gen.pollinations.ai/v1/chat/completions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: 'openai', messages })
-      }), Math.min(8000, left));
-      if (!r.ok) throw new Error('status ' + r.status);
-      const j = await r.json();
-      const text = j?.choices?.[0]?.message?.content;
-      if (typeof text === 'string' && text.includes('{')) return { content: text, via: 'pollinations' };
-      errors.push('pollinations: reply had no JSON');
-    } catch (e) {
-      errors.push('pollinations: ' + (e && e.message || e));
-    }
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + env.POLLINATIONS_KEY },
+        body: JSON.stringify({ model: 'openai-fast', messages, response_format: { type: 'json_object' } })
+      }, signal);
+      return j?.choices?.[0]?.message?.content || '';
+    }]);
   }
-  return null;
+  // Older keyless endpoint: rate limited and may disappear, but free.
+  list.push(['pollinations-legacy', async () => {
+    const j = await getJSON('https://text.pollinations.ai/openai', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'openai', messages, jsonMode: true })
+    }, signal);
+    return j?.choices?.[0]?.message?.content || '';
+  }]);
+  return list;
+}
+
+function runAI(env, messages, expect, errors) {
+  const ac = new AbortController();
+  const list = providers(env, messages, ac.signal);
+  if (!env.AI) errors.push('Workers AI binding "AI" is missing');
+  return new Promise(resolve => {
+    let pending = list.length, done = false, t = null;
+    const finish = v => { if (!done) { done = true; clearTimeout(t); ac.abort(); resolve(v); } };
+    t = setTimeout(() => { errors.push('timed out after ' + AI_BUDGET + ' ms'); finish(null); }, AI_BUDGET);
+    for (const [name, call] of list) {
+      Promise.resolve().then(call)
+        .then(text => finish({ content: usable(text, expect), via: name }))
+        .catch(e => { errors.push(name + ': ' + (e && e.message || e)); if (--pending === 0) finish(null); });
+    }
+  });
 }
 
 async function handleAI(request, env) {
@@ -103,40 +133,71 @@ async function handleAI(request, env) {
     role: m.role === 'system' ? 'system' : 'user',
     content: String(m.content || '').slice(0, 12000)
   }));
+  const expect = body.expect && typeof body.expect === 'object' ? body.expect : null;
   const errors = [];
-  const out = await runAI(env, clean, errors);
+  const out = await runAI(env, clean, expect, errors);
   if (out) return json(out);
   console.log('AI judge failed: ' + errors.join(' | '));
   return json({ error: 'all providers failed', details: errors }, 502);
 }
 
-// /api/ping shows the deployed version; /api/ping?ai=1 also runs a tiny test call to the judge.
+// /api/ping shows the deployed version; /api/ping?ai=1 also runs a tiny test of the judge.
 async function ping(url, env) {
-  const info = { ok: true, version: VERSION, ai: !!env.AI };
+  const info = { ok: true, version: VERSION, ai: !!env.AI, pollinationsKey: !!env.POLLINATIONS_KEY };
   if (url.searchParams.get('ai')) {
-    const errors = [];
-    const t0 = Date.now();
+    const errors = [], t0 = Date.now();
     const out = await runAI(env, [
-      { role: 'system', content: 'Reply with ONLY this JSON: {"ok":true}' },
+      { role: 'system', content: 'Reply with ONLY this JSON: {"scores":[5,7]}' },
       { role: 'user', content: 'ping' }
-    ], errors);
+    ], { scores: 2 }, errors);
     info.judge = out ? { working: true, via: out.via, ms: Date.now() - t0 } : { working: false, errors };
   }
   return json(info);
 }
 
-const ROOM_TTL = 6 * 60 * 60 * 1000;   // idle rooms disappear after 6 hours
-const END_GRACE = 30 * 60 * 1000;      // finished games disappear 30 minutes after the verdict
+/* ===================== Game rooms =====================
+   The server owns the game. Players send actions; the server checks each one
+   against the current step, applies it, and sends every player a fresh
+   snapshot. A step only advances when every player still in the game has
+   finished it, so nobody can be pushed past a step they have not done. */
+const ROOM_TTL = 6 * 60 * 60 * 1000;     // idle rooms disappear after 6 hours
+const END_GRACE = 30 * 60 * 1000;        // finished games disappear 30 minutes after the verdict
+const STORY_GRACE = 20 * 1000;           // after the writing deadline, wait this long for late stories
+const BONUS = 15 * 1000;                 // extra time at the end for games of 3+ minutes
+
+const clamp = (x, lo, hi, d) => { x = Math.round(+x); return isFinite(x) ? Math.min(hi, Math.max(lo, x)) : d; };
+const str = (x, n) => typeof x === 'string' ? x.slice(0, n) : '';
+function cleanCfg(a) {
+  const n = clamp(a.n, 1, 15, 5);
+  const m = clamp(a.m, 1, 150, 20);
+  let tm = clamp(a.tm, 60, 1800, 300); tm -= tm % 60;
+  return { n, m: Math.max(m, n), tm, lang: a.lang === 'it' ? 'it' : 'en' };
+}
 
 export class RoomHub {
   constructor(ctx, env) {
     this.ctx = ctx;
     this.env = env;
+    this.s = undefined;
+  }
+
+  async load() {
+    if (this.s === undefined) this.s = (await this.ctx.storage.get('state')) || null;
+    return this.s;
   }
 
   async wipe() {
+    this.s = null;
     await this.ctx.storage.deleteAll();
     await this.ctx.storage.deleteAlarm();
+  }
+
+  async save() {
+    const s = this.s;
+    s.expireAt = Math.min(s.last + ROOM_TTL, s.verdictAt ? s.verdictAt + END_GRACE : Infinity);
+    const next = s.phase === 'story' ? Math.min(s.expireAt, s.deadline + STORY_GRACE) : s.expireAt;
+    await this.ctx.storage.put('state', s);
+    await this.ctx.storage.setAlarm(Math.max(Date.now() + 1000, next));
   }
 
   refuse(code, message) {
@@ -154,75 +215,226 @@ export class RoomHub {
     const url = new URL(request.url);
     const mode = url.searchParams.get('mode') || 'resume';
     const key = (url.searchParams.get('k') || '').slice(0, 16);
+    if (!key) return this.refuse('bad', 'Missing player id');
     const now = Date.now();
 
-    let meta = await this.ctx.storage.get('meta');
-    if (meta && now - (meta.last || 0) > ROOM_TTL) { await this.wipe(); meta = null; }
+    let s = await this.load();
+    if (s && (s.v !== 5 || now >= (s.expireAt || 0))) { await this.wipe(); s = null; }
 
     if (mode === 'create') {
-      if (meta && meta.creator !== key) return this.refuse('taken', 'That code is in use.');
-      if (!meta) {
-        await this.wipe(); // also drops any legacy events left from older versions
-        meta = { creator: key, created: now, last: now };
-        await this.ctx.storage.put('meta', meta);
-        await this.ctx.storage.setAlarm(now + ROOM_TTL);
+      if (s && s.creator !== key) return this.refuse('taken', 'That code is in use.');
+      if (!s) {
+        await this.wipe(); // also drops data left by older versions
+        this.s = s = {
+          v: 5, creator: key, hostId: key, created: now, last: now,
+          phase: 'lobby', cfg: { n: 5, m: 20, tm: 300, lang: 'en' }, players: {},
+          order: null, start: null, left: {}, words: {}, stories: {}, assign: {}, verdict: null
+        };
+        await this.save();
       }
-    } else if (!meta) {
+    } else if (!s) {
       return this.refuse('notfound', 'That game has ended or the code is wrong.');
     }
 
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1]);
-    const events = (await this.ctx.storage.get('events')) || [];
-    pair[1].send(JSON.stringify({ type: 'history', events }));
+    pair[1].serializeAttachment({ pid: key });
+    pair[1].send(JSON.stringify(this.view(key)));
+    if (s.phase === 'lobby') this.broadcast(); // online dots
     return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+
+  /* ---------- helpers ---------- */
+  active() {
+    const s = this.s;
+    return (s.order || []).filter(p => !s.left[p.id]);
+  }
+  connectedIds() {
+    const ids = new Set();
+    for (const ws of this.ctx.getWebSockets()) {
+      try { const a = ws.deserializeAttachment(); if (a && a.pid) ids.add(a.pid); } catch { }
+    }
+    return ids;
+  }
+
+  view(pid) {
+    const s = this.s, act = this.active();
+    const v = {
+      type: 'state', now: Date.now(), phase: s.phase, ended: s.ended || '', hostId: s.hostId,
+      cfg: s.cfg, start: s.order ? s.start : null, verdict: s.verdict || null,
+      inGame: !!(s.order && s.order.some(p => p.id === pid)), left: !!s.left[pid],
+      judge: act.length ? act[0].id : null
+    };
+    if (s.phase === 'lobby') {
+      const online = this.connectedIds();
+      v.players = Object.values(s.players).sort((a, b) => a.ts - b.ts).map(p => ({ id: p.id, nm: p.nm, on: online.has(p.id) }));
+    }
+    if (s.order) {
+      v.order = act.map(p => ({ id: p.id, nm: p.nm, wd: !!s.words[p.id], sd: p.id in s.stories }));
+      const i = act.findIndex(p => p.id === pid), k = act.length;
+      if (i >= 0 && s.phase === 'words') v.recv = { id: act[(i + 1) % k].id, nm: act[(i + 1) % k].nm };
+      if (i >= 0 && s.phase === 'story') {
+        v.use = s.words[s.assign[pid]] || [];
+        v.storyStart = s.storyStart;
+        v.deadline = s.deadline;
+      }
+      if (s.phase === 'results') {
+        v.order.forEach(p => { p.st = s.stories[p.id] || ''; p.use = s.words[s.assign[p.id]] || []; });
+      }
+    }
+    return v;
+  }
+
+  broadcast() {
+    for (const ws of this.ctx.getWebSockets()) {
+      try { const a = ws.deserializeAttachment(); ws.send(JSON.stringify(this.view(a && a.pid))); } catch { }
+    }
+  }
+
+  // Move to the next step once every player still in the game has finished this one.
+  advance() {
+    const s = this.s, act = this.active(), now = Date.now();
+    if (s.phase === 'words' && act.every(p => s.words[p.id])) {
+      const k = act.length;
+      s.assign = {};
+      act.forEach((p, i) => { s.assign[p.id] = act[(i - 1 + k) % k].id; }); // you write with the words of the player before you
+      s.phase = 'story';
+      s.storyStart = now;
+      s.deadline = now + s.start.tm * 1000 + (s.start.tm >= 180 ? BONUS : 0);
+    }
+    if (s.phase === 'story' && act.every(p => p.id in s.stories)) s.phase = 'results';
+  }
+
+  leave(pid) {
+    const s = this.s;
+    if (s.phase === 'lobby') {
+      if (pid === s.hostId) { s.ended = 'hostEnded'; s.deleteNow = true; return true; }
+      if (!s.players[pid]) return false;
+      delete s.players[pid];
+      return true;
+    }
+    if (!s.order.some(p => p.id === pid) || s.left[pid]) return false;
+    s.left[pid] = 1;
+    const left = this.active().length;
+    if (s.verdict) { if (left <= 1) s.deleteNow = true; return true; }
+    if (left < 2) { s.ended = 'notEnough'; s.deleteNow = true; return true; }
+    this.advance(); // the leaver no longer holds anyone up
+    return true;
+  }
+
+  apply(pid, a) {
+    const s = this.s, now = Date.now();
+    if (!a || typeof a !== 'object' || s.ended) return false;
+    switch (a.t) {
+      case 'host':
+        if (pid !== s.creator || s.phase !== 'lobby') return false;
+        s.players[pid] = { id: pid, nm: str(a.nm, 16) || 'Host', ts: s.players[pid]?.ts || now };
+        s.cfg = cleanCfg(a);
+        return true;
+      case 'join':
+        if (s.phase !== 'lobby') return false;
+        s.players[pid] = { id: pid, nm: str(a.nm, 16) || 'Player', ts: s.players[pid]?.ts || now };
+        return true;
+      case 'cfg':
+        if (pid !== s.hostId || s.phase !== 'lobby') return false;
+        s.cfg = cleanCfg(a);
+        return true;
+      case 'start': {
+        if (pid !== s.hostId || s.phase !== 'lobby') return false;
+        const online = this.connectedIds();
+        const list = Object.values(s.players).sort((x, y) => x.ts - y.ts)
+          .filter(p => p.id === pid || online.has(p.id)).slice(0, 8);
+        if (list.length < 2) return false;
+        s.start = { ...s.cfg };
+        s.order = list.map(p => ({ id: p.id, nm: p.nm }));
+        s.phase = 'words';
+        return true;
+      }
+      case 'words': {
+        if (s.phase !== 'words' || !this.active().some(p => p.id === pid) || s.words[pid] || !Array.isArray(a.ws)) return false;
+        const ws = a.ws.map(w => str(String(w), 24).trim()).filter(Boolean);
+        if (ws.length !== s.start.n || a.ws.length !== s.start.n) return false;
+        s.words[pid] = ws;
+        this.advance();
+        return true;
+      }
+      case 'story': {
+        if (s.phase !== 'story' || !this.active().some(p => p.id === pid) || pid in s.stories) return false;
+        const words = str(a.st, 2500).trim().split(/\s+/).filter(Boolean);
+        s.stories[pid] = words.slice(0, s.start.m).join(' ');
+        this.advance();
+        return true;
+      }
+      case 'verdict': {
+        if (s.phase !== 'results' || s.verdict) return false;
+        const act = this.active();
+        if (!act.some(p => p.id === a.win)) return false;
+        const sc = Array.isArray(a.sc) && a.sc.length === act.length ? a.sc.map(x => clamp(x, 1, 10, 1)) : null;
+        s.verdict = { win: a.win, sc, why: str(a.why, 260) };
+        s.verdictAt = now;
+        return true;
+      }
+      case 'leave':
+        return this.leave(pid);
+    }
+    return false;
   }
 
   async webSocketMessage(ws, message) {
     let packet;
-    try {
-      packet = JSON.parse(typeof message === 'string' ? message : new TextDecoder().decode(message));
-    } catch {
+    try { packet = JSON.parse(typeof message === 'string' ? message : new TextDecoder().decode(message)); } catch { return; }
+    if (!packet || packet.type !== 'act') return;
+    const pid = (ws.deserializeAttachment() || {}).pid;
+    const s = await this.load();
+    const ack = JSON.stringify({ type: 'ack', aid: String(packet.aid || '') });
+    if (!s || !pid) { try { ws.send(ack); ws.send(JSON.stringify({ type: 'error', code: 'notfound' })); } catch { } return; }
+    const changed = this.apply(pid, packet.a);
+    // The new state goes out before the acknowledgement, so a player never
+    // sees their screen step back while waiting for it.
+    if (!changed) {
+      try { ws.send(JSON.stringify(this.view(pid))); ws.send(ack); } catch { }
       return;
     }
-    const ev = packet && packet.event;
-    if (packet?.type !== 'event' || !ev || typeof ev !== 'object' ||
-        typeof ev.e !== 'string' || typeof ev.t !== 'string' || typeof ev.id !== 'string') return;
-
-    const meta = await this.ctx.storage.get('meta');
-    if (!meta) return;
-    const events = (await this.ctx.storage.get('events')) || [];
-    if (events.some(item => item.e === ev.e)) return;
-    events.push(ev);
-    await this.ctx.storage.put('events', events.slice(-1000));
-
-    const now = Date.now();
-    meta.last = now;
-    let expire = now + ROOM_TTL;
-    if (ev.t === 'verdict') { meta.ended = now; }
-    if (ev.t === 'leave' && ev.h === true) { meta.ended = now; expire = now + 5 * 60 * 1000; }
-    if (meta.ended) expire = Math.min(expire, meta.ended + END_GRACE);
-    await this.ctx.storage.put('meta', meta);
-    await this.ctx.storage.setAlarm(expire);
-
-    const outgoing = JSON.stringify({ type: 'event', event: ev });
-    for (const peer of this.ctx.getWebSockets()) {
-      try { peer.send(outgoing); } catch { /* closed peer */ }
+    s.last = Date.now();
+    if (s.deleteNow) {
+      this.broadcast();
+      try { ws.send(ack); } catch { }
+      await this.wipe();
+      return;
     }
+    await this.save();
+    this.broadcast();
+    try { ws.send(ack); } catch { }
   }
 
   async alarm() {
-    await this.wipe();
-    for (const peer of this.ctx.getWebSockets()) {
-      try { peer.close(1000, 'ended'); } catch { /* ignore */ }
+    const s = await this.load();
+    if (!s) return;
+    const now = Date.now();
+    if (s.phase === 'story' && now >= s.deadline + STORY_GRACE) {
+      // Time is up: anyone who still has not sent a story gets an empty one.
+      for (const p of this.active()) if (!(p.id in s.stories)) s.stories[p.id] = '';
+      this.advance();
+      s.last = now;
+      await this.save();
+      this.broadcast();
+      return;
     }
+    if (now >= (s.expireAt || 0)) {
+      await this.wipe();
+      for (const ws of this.ctx.getWebSockets()) { try { ws.close(1000, 'ended'); } catch { } }
+      return;
+    }
+    await this.save();
   }
 
   async webSocketClose(ws) {
-    try { ws.close(); } catch { /* already closed */ }
+    try { ws.close(); } catch { }
+    const s = await this.load();
+    if (s && s.phase === 'lobby') this.broadcast(); // keep the lobby's online dots current
   }
 
   async webSocketError(ws) {
-    try { ws.close(); } catch { /* already closed */ }
+    try { ws.close(); } catch { }
   }
 }
