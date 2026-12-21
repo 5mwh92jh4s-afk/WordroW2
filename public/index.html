@@ -51,6 +51,7 @@ textarea{min-height:200px;resize:vertical;line-height:1.6;padding:14px}
 .chip.done{background:var(--good);color:#fff;border-color:var(--good)}
 .chip button{all:unset;cursor:pointer;font-size:1.1rem;line-height:1}
 .corner{position:fixed;top:calc(env(safe-area-inset-top,0px) + 10px);right:12px;z-index:10;background:var(--chipbg);color:var(--ink);border:1.5px solid var(--chipline);border-radius:999px;padding:5px 14px;font-weight:700;font-size:.95rem;box-shadow:0 4px 14px rgba(20,33,61,.18)}
+.corner.lv{right:auto;left:12px;font-size:.8rem;padding:5px 11px;cursor:pointer;font-family:inherit}
 .corner.tm{right:auto;left:50%;transform:translateX(-50%);font-size:1.2rem;padding:6px 20px;box-shadow:0 6px 18px rgba(20,33,61,.28)}
 .corner.tm.blink{animation:tblink 1s ease-in-out infinite}
 @keyframes tblink{0%,100%{transform:translateX(-50%) scale(1)}50%{transform:translateX(-50%) scale(1.1);background:var(--bad);color:#fff;border-color:var(--bad)}}
@@ -111,19 +112,20 @@ mark{background:var(--hl);color:inherit;font-weight:inherit;padding:1px 3px;bord
 </head>
 <body>
 <div id="corner" class="corner" hidden></div>
+<button id="leaveBtn" class="corner lv" type="button" hidden>Leave game</button>
 <div id="timer" class="corner tm" hidden></div>
 <main id="app"></main>
 <div id="sky"></div>
 <script>
 (function(){
 function aiCall(messages,tries){
-  tries=tries||3;
+  tries=tries||2;
   function once(n){
-    var ac=window.AbortController?new AbortController():null,tm=setTimeout(function(){if(ac)ac.abort()},45000);
+    var aborted=false,ac=window.AbortController?new AbortController():null,tm=setTimeout(function(){if(ac){aborted=true;ac.abort()}},30000);
     return fetch('/api/ai',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({messages:messages}),signal:ac?ac.signal:undefined})
     .then(function(r){clearTimeout(tm);if(!r.ok)throw new Error('http');return r.json()})
     .then(function(j){if(!j||!j.content)throw new Error('empty');return j.content})
-    .catch(function(e){clearTimeout(tm);if(n>=tries)throw e;return new Promise(function(res){setTimeout(res,800*n)}).then(function(){return once(n+1)})});
+      .catch(function(e){clearTimeout(tm);if(aborted||n>=tries)throw e;return new Promise(function(res){setTimeout(res,800*n)}).then(function(){return once(n+1)})});
   }
   return once(1);
 }
@@ -133,10 +135,10 @@ var ENV='<svg class="env" viewBox="0 0 110 80" aria-hidden="true"><rect x="4" y=
 var CROWN='<svg class="crown" viewBox="0 0 80 60" aria-hidden="true"><defs><linearGradient id="gd" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe27a"/><stop offset="1" stop-color="#e29b00"/></linearGradient></defs><path d="M6 50 L9 14 L27 31 L40 8 L53 31 L71 14 L74 50Z" fill="url(#gd)" stroke="#b97800" stroke-width="2.5" stroke-linejoin="round"/><rect x="6" y="46" width="68" height="9" rx="3" fill="#f2b100" stroke="#b97800" stroke-width="2.5"/><circle cx="9" cy="13" r="4" fill="#ff5d73"/><circle cx="40" cy="7" r="4.5" fill="#4ecdc4"/><circle cx="71" cy="13" r="4" fill="#7aa2ff"/></svg>';
 function star(l,t,d){return '<svg class="sp" style="left:'+l+'%;top:'+t+'px;animation-delay:'+d+'s" viewBox="0 0 12 12" aria-hidden="true"><path d="M6 0 L7.4 4.6 L12 6 L7.4 7.4 L6 12 L4.6 7.4 L0 6 L4.6 4.6Z" fill="#f5b800"/></svg>'}
 function rnd(n){return Math.random().toString(36).slice(2,2+(n||8))}
-function ss(k,v){try{if(v===undefined)return sessionStorage.getItem(k);if(v===null)sessionStorage.removeItem(k);else sessionStorage.setItem(k,v)}catch(e){}return null}
+function ss(k,v){try{if(v===undefined)return localStorage.getItem(k);if(v===null)localStorage.removeItem(k);else localStorage.setItem(k,v)}catch(e){}return null}
 var me={id:ss('wsid')||rnd(8),nm:''};ss('wsid',me.id);
 var gameLang='en',EV=[],seen={},es=null,code='',isHost=false,scr='connect',cfg={n:5,m:20,tm:300,lang:'en'},myWords=[],myStory='',online=false,netErr='';
-var outbox=[],socket=null,reconnectTimer=null,reconnectDelay=1000,relayCount=0,cfgT=null,revealed=false,revealDone=false,judging=false,judgeErr=false,judgeTimer=null,timers=[],timerInt=null,jstate='',judgeShown=false;
+var connMode='resume',createTries=0,outbox=[],socket=null,reconnectTimer=null,reconnectDelay=1000,relayCount=0,cfgT=null,revealed=false,revealDone=false,judging=false,judgeErr=false,judgeTimer=null,timers=[],timerInt=null,jstate='',judgeShown=false;
 var REDUCED=matchMedia('(prefers-reduced-motion: reduce)').matches;
 function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
 function $(id){return document.getElementById(id)}
@@ -255,20 +257,25 @@ function add(ev,rel){
 function open_(){
   if(!code)return;
   if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null}
-  if(socket){try{socket.close()}catch(e){}socket=null}
+  killSocket();
   var scheme=location.protocol==='https:'?'wss:':'ws:';
-  try{socket=new WebSocket(scheme+'//'+location.host+roomPath())}catch(e){scheduleReconnect();return}
+  try{socket=new WebSocket(scheme+'//'+location.host+roomPath()+'?mode='+connMode+'&k='+encodeURIComponent(me.id))}catch(e){scheduleReconnect();return}
   socket.onopen=function(){online=true;netErr='';reconnectDelay=1000;sendQueued();refresh(true)};
   socket.onmessage=function(m){
     try{var d=JSON.parse(m.data);
-      if(d.type==='history'&&Array.isArray(d.events)){d.events.forEach(function(ev){add(ev,true)})}
+      if(d.type==='history'&&Array.isArray(d.events)){connMode='resume';d.events.forEach(function(ev){add(ev,true)})}
       else if(d.type==='event'&&d.event)add(d.event,true);
-      else if(d.type==='error'){netErr=d.message||'Room connection error';refresh(true)}
+      else if(d.type==='error'){
+        if(d.code==='taken'&&isHost&&createTries<8){createTries++;var A='ABCDEFGHJKMNPQRSTUVWXYZ',c2='';for(var i=0;i<4;i++)c2+=A[Math.floor(Math.random()*A.length)];enter(c2,true,false,true)}
+        else if(d.code==='notfound'){leave('That game has ended or the code is wrong.',true)}
+        else{netErr=d.message||'Room connection error';refresh(true)}
+      }
     }catch(e){}
   };
   socket.onerror=function(){online=false;netErr='Reconnecting to the game…';refresh(true)};
   socket.onclose=function(){online=false;refresh(true);scheduleReconnect()};
 }
+function killSocket(){if(socket){socket.onopen=socket.onmessage=socket.onerror=socket.onclose=null;try{socket.close()}catch(e){}socket=null}}
 function scheduleReconnect(){
   if(!code||reconnectTimer)return;
   reconnectTimer=setTimeout(function(){reconnectTimer=null;open_()},reconnectDelay);
@@ -278,7 +285,7 @@ function diag(){return 'Cloudflare room '+(online?'connected':'reconnecting')+',
 
 /* ---------- state from the event log ---------- */
 function derive(){
-  var P={},hostId=null,hcfg={n:5,m:20,tm:300,lang:'en'},start=null,W={},ST={},V=null;
+  var ended='',P={},hostId=null,hcfg={n:5,m:20,tm:300,lang:'en'},start=null,W={},ST={},V=null;
   function nn(x){return Math.min(15,Math.max(1,+x||5))}
   function mm(x){return Math.min(150,Math.max(1,+x||50))}
   function tt(x){x=+x;return x>=60&&x<=1800&&x%60===0?x:300}
@@ -286,6 +293,11 @@ function derive(){
     var id=str(e.id,12);if(!id)return;
     if(e.t==='host'&&!hostId){hostId=id;hcfg={n:nn(e.n),m:mm(e.m),tm:tt(e.tm),lang:e.lang==='it'?'it':'en'};P[id]={id:id,nm:str(e.nm,16)||'Host',ts:+e.ts||0}}
     else if(e.t==='join'){if(!P[id])P[id]={id:id,nm:str(e.nm,16)||'Player',ts:+e.ts||0}}
+    else if(e.t==='leave'){
+      if(V){}
+      else if(!start){if(id===hostId)ended='The host ended the game.';else delete P[id]}
+      else if(start.order.some(function(p){return p.id===id}))ended='A player left, so the game ended.';
+    }
     else if(e.t==='cfg'&&id===hostId&&!start){hcfg={n:nn(e.n),m:mm(e.m),tm:tt(e.tm),lang:e.lang==='it'?'it':'en'}}
     else if(e.t==='start'&&id===hostId&&!start&&Array.isArray(e.order)){
       var o=e.order.slice(0,8).map(function(p){return {id:str(p&&p.id,12),nm:str(p&&p.nm,16)||'Player'}}).filter(function(p){return p.id});
@@ -298,7 +310,7 @@ function derive(){
       V={win:e.win,why:str(e.why,260),sc:sc};
     }
   });
-  var D={P:P,hostId:hostId,cfg:hcfg,start:start,verdict:V,players:Object.keys(P).map(function(k){return P[k]}).sort(function(a,b){return a.ts-b.ts}),phase:'lobby'};
+  var D={ended:ended,P:P,hostId:hostId,cfg:hcfg,start:start,verdict:V,players:Object.keys(P).map(function(k){return P[k]}).sort(function(a,b){return a.ts-b.ts}),phase:'lobby'};
   if(start){gameLang=start.lang||hcfg.lang||'en';
     D.order=start.order.map(function(p){return {id:p.id,nm:p.nm,ws:W[p.id]||[],wd:!!W[p.id],st:ST[p.id]||'',sd:p.id in ST}});
     var i=D.order.findIndex(function(p){return p.id===me.id}),k=D.order.length;
@@ -318,6 +330,7 @@ function pick(D){
 function refresh(force){
   if(scr==='connect'||!code)return;
   var D=derive(),n=pick(D);
+  if(D.ended&&!D.verdict){var why=D.ended;setTimeout(function(){if(code)leave(why,true)},0);return}
   if(D.phase==='results'&&!D.verdict&&!judgeTimer&&D.me){judgeTimer=setTimeout(function(){if(!derive().verdict)askJudge()},isHost?600:25000)}
   if(n!==scr||n==='lobby'||n==='waitw'||n==='waits'||n==='late'){scr=n;build(D)}
   else if(scr==='results')judgeUpdate(D);
@@ -328,7 +341,7 @@ function build(D){
   if(scr!=='story')stopFocusMusic();
   clearTimers();
   if(scr==='lobby')lobby(D);
-  else if(scr==='late'){showCorner('');app.innerHTML='<h2>Game already started</h2><p class="mute">This game began before you joined. Start a new one or join another code.</p><button class="btn full" id="bk">Back</button>';$('bk').onclick=leave}
+  else if(scr==='late'){showCorner('');app.innerHTML='<h2>Game already started</h2><p class="mute">This game began before you joined. Start a new one or join another code.</p><button class="btn full" id="bk">Back</button>';$('bk').onclick=function(){leave('')}}
   else if(scr==='words')words(D);
   else if(scr==='story')story(D);
   else if(scr==='waitw')wait(D,'wd','Words locked in. Waiting for everyone…');
@@ -340,18 +353,20 @@ function build(D){
 
 /* ---------- screens ---------- */
 function connect(msg){
-  document.body.classList.add('home');scr='connect';showCorner('');clearTimers();
+  document.body.classList.add('home');scr='connect';showCorner('');clearTimers();$('leaveBtn').hidden=true;
   app.innerHTML=LOGO+'<h1 class="brand"><span class="w">W</span>ordro<span class="w">W</span></h1><h2 style="margin:4px 0 8px;font-size:1.45rem">Let’s write a little story!</h2><p class="mute">Pick words for a friend, then each write a tiny story using the words you were given. You’ll need to impress the judge to earn victory!</p>'+
   '<div class="card"><label for="nm">Your name</label><input id="nm" type="text" maxlength="16" autocomplete="off" placeholder="Required" value="'+esc(me.nm)+'" style="margin-top:6px"><p class="err" id="nme"></p></div>'+
   '<div class="card"><h2>Start a new game</h2><p class="mute" style="margin-bottom:0">You’ll get a code to share with your friends.</p><button class="btn full" id="mk">Create a game</button></div>'+
   '<div class="or">or</div>'+
-  '<div class="card"><h2>Join a friend’s game</h2><div class="row" style="margin-bottom:0"><input id="cd" type="text" maxlength="4" autocomplete="off" autocapitalize="characters" placeholder="CODE" style="text-transform:uppercase"><button class="btn alt" id="jn">Join</button></div><p class="err" id="st">'+esc(msg||'')+'</p></div>';
+  '<div class="card"><h2>Join a friend’s game</h2><div class="row" style="margin-bottom:0"><input id="cd" type="text" maxlength="4" autocomplete="off" autocapitalize="characters" placeholder="CODE" style="text-transform:uppercase"><button class="btn alt" id="jn">Join</button></div><p class="err" id="st">'+esc(msg||'')+'</p></div><p class="mute" style="text-align:center;font-size:.75rem">build v3</p>';
   function name(){var v=$('nm').value.trim().slice(0,16);if(!v){$('nme').textContent='Please enter your name first.';$('nm').focus();return null}$('nme').textContent='';return v}
   $('mk').onclick=function(){var n=name();if(!n)return;me.nm=n;var c='',A='ABCDEFGHJKMNPQRSTUVWXYZ';for(var i=0;i<4;i++)c+=A[Math.floor(Math.random()*A.length)];enter(c,true)};
   $('jn').onclick=function(){var n=name();if(!n)return;me.nm=n;var c=$('cd').value.trim().toUpperCase();if(!/^[A-Z]{4}$/.test(c)){$('st').textContent='Enter the 4-letter code.';return}enter(c,false)};
 }
-function enter(c,host,resume){
+function enter(c,host,resume,retry){
   document.body.classList.remove('home');
+  connMode=resume?'resume':(host?'create':'join');if(!retry)createTries=0;outbox=[];
+  $('leaveBtn').hidden=false;
   code=c;isHost=host;EV=[];seen={};myWords=[];myStory='';online=false;netErr='';relayCount=0;
   revealed=false;revealDone=false;judging=false;judgeErr=false;judgeTimer=null;jstate='';judgeShown=false;
   ss('wsgame',JSON.stringify({c:c,h:host,n:me.nm,cfg:cfg}));
@@ -360,7 +375,26 @@ function enter(c,host,resume){
   var presence=host?{t:'host',id:me.id,nm:me.nm,n:cfg.n,m:cfg.m,tm:cfg.tm,lang:cfg.lang,ts:Date.now()}:{t:'join',id:me.id,nm:me.nm,ts:Date.now()};
   post(presence);
 }
-function leave(msg){if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null}if(socket){try{socket.close()}catch(e){}socket=null}code='';ss('wsgame',null);EV=[];seen={};clearTimeout(judgeTimer);judgeTimer=null;connect(typeof msg==='string'?msg:'')}
+function wipeLocal(){
+  try{localStorage.clear()}catch(e){}try{sessionStorage.clear()}catch(e){}
+  try{document.cookie.split(';').forEach(function(c){var n=c.split('=')[0].trim();if(!n)return;
+    ['/',location.pathname].forEach(function(p){document.cookie=n+'=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path='+p})})}catch(e){}
+}
+function leave(msg,silent){
+  var text=typeof msg==='string'?msg:'';
+  if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null}
+  /* tell the room, best effort, before closing */
+  if(code&&socket&&socket.readyState===WebSocket.OPEN&&!silent){
+    try{socket.send(JSON.stringify({type:'event',event:{e:rnd(12),at:Date.now(),t:'leave',id:me.id,h:!!isHost&&!derive().start}}))}catch(e){}
+  }
+  var s=socket;socket=null;
+  if(s){s.onopen=s.onmessage=s.onerror=s.onclose=null;setTimeout(function(){try{s.close()}catch(e){}},250)}
+  code='';EV=[];seen={};outbox=[];online=false;isHost=false;
+  clearTimeout(judgeTimer);judgeTimer=null;clearTimers();
+  wipeLocal();me.id=rnd(8);ss('wsid',me.id);
+  connect(text);
+}
+function confirmLeave(){if(confirm('Leave this game? You will be removed and your saved game on this device will be deleted.'))leave('')}
 function minM(n){return (Math.floor(n/5)+1)*5}
 function lobby(D){
   showCorner('');
@@ -507,7 +541,7 @@ function show(D){
   });
   h+='<div class="card rev" id="judge" style="animation-delay:'+(REDUCED?0:k*1.2+.3)+'s"></div><button class="btn alt full rev" id="again" style="animation-delay:'+(REDUCED?0:k*1.2+.6)+'s">Play again</button>';
   app.innerHTML=h;
-  $('again').onclick=leave;
+  $('again').onclick=function(){leave('')};
   later(function(){revealDone=true;judgeUpdate(derive())},REDUCED?100:(k*1200+300));
 }
 
@@ -528,7 +562,7 @@ function askJudge(){
     if(!D.order[wi])throw 0;
     judging=false;post({t:'verdict',id:me.id,win:D.order[wi].id,sc:sc,why:str(String(o.why||''),260)});
   }
-  aiCall([{role:'system',content:sys},{role:'user',content:list}],3)
+  aiCall([{role:'system',content:sys},{role:'user',content:list}],2)
   .then(function(txt){finish(JSON.parse(txt.match(/\{[\s\S]*\}/)[0]))})
   .catch(function(){
     /* AI unreachable or gave bad output: score locally so a verdict always appears */
@@ -652,6 +686,7 @@ mkBird();requestAnimationFrame(tick);
 })();
 
 /* ---------- start ---------- */
+$('leaveBtn').onclick=confirmLeave;
 var saved=null;try{saved=JSON.parse(ss('wsgame')||'null')}catch(e){}
 if(saved&&/^[A-Z]{4}$/.test(saved.c||'')){me.nm=str(saved.n,16);if(saved.cfg&&typeof saved.cfg==='object'){cfg.n=+saved.cfg.n||5;cfg.m=+saved.cfg.m||20;cfg.tm=+saved.cfg.tm||300;cfg.lang=saved.cfg.lang==='it'?'it':'en'}enter(saved.c,!!saved.h,true)}else connect();
 })();
