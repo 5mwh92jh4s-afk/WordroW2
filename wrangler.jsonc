@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "wordrow-multiplayer",
+  "name": "wordrow8",
   "main": "src/worker.js",
   "compatibility_date": "2026-12-20",
   "assets": {
