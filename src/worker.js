@@ -8,7 +8,7 @@ export default {
       return env.ROOMS.get(id).fetch(request);
     }
     if (url.pathname === '/api/ai') return handleAI(request, env);
-    if (url.pathname === '/api/ping') return json({ ok: true, version: VERSION, ai: !!env.AI });
+    if (url.pathname === '/api/ping') return ping(url, env);
     const res = await env.ASSETS.fetch(request);
     const type = res.headers.get('Content-Type') || '';
     if (type.includes('text/html')) {
@@ -19,18 +19,23 @@ export default {
     return res;
   }
 };
-const VERSION = 'v3';
+const VERSION = 'v4';
 
+// Tried in order. A model that is missing or slow is skipped; the whole AI step
+// stays under AI_BUDGET so the browser (35 s timeout) always gets an answer.
 const CF_MODELS = [
-  '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
-  '@cf/meta/llama-3.1-8b-instruct'
+  ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', 12000],
+  ['@cf/meta/llama-3.1-8b-instruct-fast', 7000],
+  ['@cf/meta/llama-3.1-8b-instruct', 7000]
 ];
+const AI_BUDGET = 26000;
 
 function withTimeout(promise, ms) {
+  let t;
   return Promise.race([
     promise,
-    new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))
-  ]);
+    new Promise((_, rej) => { t = setTimeout(() => rej(new Error('timeout after ' + ms + ' ms')), ms); })
+  ]).finally(() => clearTimeout(t));
 }
 
 function json(obj, status = 200) {
@@ -38,6 +43,54 @@ function json(obj, status = 200) {
     status,
     headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
   });
+}
+
+// Workers AI replies come in a few shapes depending on the model.
+function replyText(out) {
+  if (!out) return '';
+  if (typeof out === 'string') return out;
+  const r = out.response ?? out.result?.response ?? out.choices?.[0]?.message?.content ?? out.output_text;
+  if (typeof r === 'string') return r;
+  if (r && typeof r === 'object') return JSON.stringify(r);
+  return '';
+}
+
+async function runAI(env, messages, errors) {
+  const started = Date.now();
+  if (!env.AI) errors.push('Workers AI binding "AI" is missing (check wrangler.jsonc "ai" and redeploy)');
+  else {
+    for (const [model, ms] of CF_MODELS) {
+      const left = AI_BUDGET - (Date.now() - started);
+      if (left < 2500) break;
+      try {
+        const out = await withTimeout(env.AI.run(model, { messages, max_tokens: 400, temperature: 0.6 }), Math.min(ms, left));
+        const text = replyText(out);
+        if (text.includes('{')) return { content: text, via: model };
+        errors.push(model + ': reply had no JSON');
+      } catch (e) {
+        errors.push(model + ': ' + (e && e.message || e));
+      }
+    }
+  }
+  // Backup provider, only if there is still time left.
+  const left = AI_BUDGET - (Date.now() - started);
+  if (left >= 2500) {
+    try {
+      const r = await withTimeout(fetch('https://text.pollinations.ai/openai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'openai', messages })
+      }), Math.min(8000, left));
+      if (!r.ok) throw new Error('status ' + r.status);
+      const j = await r.json();
+      const text = j?.choices?.[0]?.message?.content;
+      if (typeof text === 'string' && text.includes('{')) return { content: text, via: 'pollinations' };
+      errors.push('pollinations: reply had no JSON');
+    } catch (e) {
+      errors.push('pollinations: ' + (e && e.message || e));
+    }
+  }
+  return null;
 }
 
 async function handleAI(request, env) {
@@ -50,33 +103,26 @@ async function handleAI(request, env) {
     role: m.role === 'system' ? 'system' : 'user',
     content: String(m.content || '').slice(0, 12000)
   }));
+  const errors = [];
+  const out = await runAI(env, clean, errors);
+  if (out) return json(out);
+  console.log('AI judge failed: ' + errors.join(' | '));
+  return json({ error: 'all providers failed', details: errors }, 502);
+}
 
-  // 1) Cloudflare Workers AI (same network, no API key, most reliable)
-  if (env.AI) {
-    for (const model of CF_MODELS) {
-      try {
-        const out = await withTimeout(env.AI.run(model, { messages: clean, max_tokens: 400, temperature: 0.7 }), 10000);
-        const text = typeof out?.response === 'string' ? out.response : (out?.response ? JSON.stringify(out.response) : '');
-        if (text && text.includes('{')) return json({ content: text, via: model });
-      } catch { /* try next */ }
-    }
+// /api/ping shows the deployed version; /api/ping?ai=1 also runs a tiny test call to the judge.
+async function ping(url, env) {
+  const info = { ok: true, version: VERSION, ai: !!env.AI };
+  if (url.searchParams.get('ai')) {
+    const errors = [];
+    const t0 = Date.now();
+    const out = await runAI(env, [
+      { role: 'system', content: 'Reply with ONLY this JSON: {"ok":true}' },
+      { role: 'user', content: 'ping' }
+    ], errors);
+    info.judge = out ? { working: true, via: out.via, ms: Date.now() - t0 } : { working: false, errors };
   }
-
-  // 2) Pollinations, called from the server with retries
-  for (let i = 0; i < 1; i++) {
-    try {
-      const r = await withTimeout(fetch('https://text.pollinations.ai/openai', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: 'openai', messages: clean })
-      }), 9000);
-      if (!r.ok) throw new Error('status ' + r.status);
-      const j = await r.json();
-      const text = j?.choices?.[0]?.message?.content;
-      if (text && text.includes('{')) return json({ content: text, via: 'pollinations' });
-    } catch { /* retry */ }
-  }
-  return json({ error: 'all providers failed' }, 502);
+  return json(info);
 }
 
 const ROOM_TTL = 6 * 60 * 60 * 1000;   // idle rooms disappear after 6 hours
