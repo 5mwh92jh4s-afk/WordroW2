@@ -220,7 +220,7 @@ en:{leave:'Leave game',leaveConfirm:'Leave this game? You will be removed and yo
  allIn:'All stories are in!',allInText:'Everyone has finished writing. Ready to read them?',reveal:'Reveal the stories',
  s1:'Ready?',s2:'Pens down…',s3:'Here they come!',stories:'The stories',whose:function(nm){return nm+'’s story'},
  again:'Play again',judge:'The judge',reading:'Reading the stories…',judgeErr:'The judge is taking a break. Try again in a moment.',
- retry:'Try again',winner:'Winner',
+ retry:'Try again',winner:'Winner',droppedTitle:'The game went on without you',droppedText:'You were offline while the others chose their words, so they carried on without you. You can start or join a new game.',
  typoTitle:'Not in the dictionary: check the spelling',typoMsg:function(w){return '“'+w+'” is not in the dictionary. Check the spelling, or keep it as it is.'},maybe:function(s){return 'Use “'+s+'”'},
  wordsFrom:function(n){return 'Words chosen by '+n+'.'},wordsBy:function(n){return 'Words by '+n},inspired:function(n){return 'Inspired by words from '+n},
  leftGame:'Left the game',autoSent:'Sent when time ran out',invalid:'Not valid',badEmpty:'nothing written',
@@ -254,7 +254,7 @@ it:{leave:'Esci dalla partita',leaveConfirm:'Vuoi uscire dalla partita? Verrai r
  allIn:'Tutte le storie sono arrivate!',allInText:'Tutti hanno finito di scrivere. Pronti a leggerle?',reveal:'Svela le storie',
  s1:'Pronti?',s2:'Giù le penne…',s3:'Eccole!',stories:'Le storie',whose:function(nm){return 'La storia di '+nm},
  again:'Gioca ancora',judge:'Il giudice',reading:'Il giudice sta leggendo le storie…',judgeErr:'Il giudice si è preso una pausa. Riprova tra un attimo.',
- retry:'Riprova',winner:'Vincitore',
+ retry:'Riprova',winner:'Vincitore',droppedTitle:'La partita è andata avanti senza di te',droppedText:'Eri offline mentre gli altri sceglievano le parole, quindi hanno continuato senza di te. Puoi iniziare o unirti a una nuova partita.',
  typoTitle:'Non è nel dizionario: controlla l’ortografia',typoMsg:function(w){return '“'+w+'” non è nel dizionario. Controlla l’ortografia, oppure tienila così.'},maybe:function(s){return 'Usa “'+s+'”'},
  wordsFrom:function(n){return 'Parole scelte da '+n+'.'},wordsBy:function(n){return 'Parole di '+n},inspired:function(n){return 'Ispirato dalle parole di '+n},
  leftGame:'Uscito dalla partita',autoSent:'Inviata allo scadere del tempo',invalid:'Non valida',badEmpty:'non ha scritto nulla',
@@ -264,7 +264,7 @@ var uiLang=(function(){try{var v=localStorage.getItem('wslang');if(v==='it'||v==
 function T(k){var a=[].slice.call(arguments,1),s=(L[uiLang]&&L[uiLang][k]!=null)?L[uiLang][k]:L.en[k];return typeof s==='function'?s.apply(null,a):s}
 function setUiLang(l){l=l==='it'?'it':'en';uiLang=l;document.documentElement.lang=l;var b=document.getElementById('leaveBtn');if(b)b.textContent=T('leave')}
 var app=document.getElementById('app'),corner=document.getElementById('corner');
-var APP_VERSION='v6',serverVersion='';
+var APP_VERSION='v7',serverVersion='';
 /* Show the server's version next to the page's, so an out-of-date deploy is easy to spot. */
 function checkServer(){
   function show(){var el=$('ver');if(!el)return;el.textContent=T('version')+' '+APP_VERSION+(serverVersion&&serverVersion!==APP_VERSION?' · '+T('server')+' '+serverVersion+' ⚠':'')}
@@ -473,8 +473,9 @@ function open_(){
   if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null}
   killSocket();
   try{socket=new WebSocket(wsUrl(code,me.id,connMode))}catch(e){scheduleReconnect();return}
-  socket.onopen=function(){online=true;netErr='';reconnectDelay=1000;sendQueued();if(draftNow)draftNow();refresh(true)};
+  socket.onopen=function(){lastMsg=Date.now();online=true;netErr='';reconnectDelay=1000;sendQueued();if(draftNow)draftNow();refresh(true)};
   socket.onmessage=function(m){
+    lastMsg=Date.now();
     var d;try{d=JSON.parse(m.data)}catch(e){return}
     if(d.type==='state'){connMode='resume';clockOff=(+d.now||Date.now())-Date.now();S=d;refresh()}
     else if(d.type==='ack'){outbox=outbox.filter(function(p){return p.aid!==d.aid})}
@@ -490,6 +491,24 @@ function open_(){
   };
   socket.onerror=function(){online=false;netErr=T('reconnecting');refresh(true)};
   socket.onclose=function(){online=false;refresh(true);scheduleReconnect()};
+}
+/* Heartbeat: a phone that wakes up can keep a dead connection that still looks open.
+   The server answers every "ping"; if nothing comes back, reconnect straight away. */
+var lastMsg=0;
+function alive(){return socket&&socket.readyState===WebSocket.OPEN&&Date.now()-lastMsg<20000}
+function heartbeat(){
+  if(!code||roomGone)return;
+  if(socket&&socket.readyState===WebSocket.OPEN){
+    if(Date.now()-lastMsg>20000){online=false;refresh(true);if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null}reconnectDelay=1000;open_();return}
+    try{socket.send('ping')}catch(e){}
+  }else if(!socket||socket.readyState===WebSocket.CLOSED){if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null}reconnectDelay=1000;open_()}
+}
+setInterval(heartbeat,5000);
+function wake(){
+  if(!code||roomGone)return;
+  /* back from the lock screen or another app: check the connection now, don't wait */
+  if(!socket||socket.readyState!==WebSocket.OPEN||Date.now()-lastMsg>8000){if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null}reconnectDelay=1000;open_()}
+  else{try{socket.send('ping')}catch(e){}setTimeout(function(){if(Date.now()-lastMsg>3000&&code&&!roomGone){reconnectDelay=1000;open_()}},3500)}
 }
 function killSocket(){if(socket){socket.onopen=socket.onmessage=socket.onerror=socket.onclose=null;try{socket.close()}catch(e){}socket=null}}
 function scheduleReconnect(){
@@ -508,7 +527,7 @@ function sendLeave(c,id,s){
 function derive(){
   if(!S)return {phase:'connecting',players:[],cfg:cfg,hostId:isHost?me.id:null,start:null};
   var D={phase:S.phase,ended:S.ended,hostId:S.hostId,cfg:S.cfg||cfg,start:S.start,verdict:S.verdict,players:S.players||[],
-    order:S.order||null,recv:S.recv||null,use:S.use||[],deadline:+S.deadline||0,judge:S.judge,inGame:S.inGame,left:S.left,me:null};
+    order:S.order||null,recv:S.recv||null,dropped:!!S.dropped,use:S.use||[],deadline:+S.deadline||0,judge:S.judge,inGame:S.inGame,left:S.left,me:null};
   if(D.start)gameLang=D.start.lang==='it'?'it':'en';
   if(D.order)D.me=D.order.filter(function(p){return p.id===me.id})[0]||null;
   D.from=S.from||'';
@@ -537,7 +556,7 @@ function build(D){
   clearTimers();draftNow=null;
   $('leaveBtn').hidden=false;$('topbar').hidden=false;
   if(scr==='lobby')lobby(D);
-  else if(scr==='late'){showCorner('');app.innerHTML='<h2>'+T('lateTitle')+'</h2><p class="mute">'+T('lateText')+'</p><button class="btn full" id="bk">'+T('back')+'</button>';$('bk').onclick=function(){leave('')}}
+  else if(scr==='late'){showCorner('');var dr=D.dropped;app.innerHTML='<h2>'+T(dr?'droppedTitle':'lateTitle')+'</h2><p class="mute">'+T(dr?'droppedText':'lateText')+'</p><button class="btn full" id="bk">'+T('back')+'</button>';$('bk').onclick=function(){leave('')}}
   else if(scr==='words')words(D);
   else if(scr==='story')story(D);
   else if(scr==='waitw')wait(D,'wd',T('wordsLocked'));
@@ -951,7 +970,8 @@ mkBird();requestAnimationFrame(tick);
 
 /* ---------- start ---------- */
 $('leaveBtn').onclick=confirmLeave;
-document.addEventListener('visibilitychange',function(){if(document.hidden&&draftNow)draftNow()});
+document.addEventListener('visibilitychange',function(){if(document.hidden){if(draftNow)draftNow()}else wake()});
+window.addEventListener('pageshow',wake);window.addEventListener('online',wake);window.addEventListener('focus',wake);
 window.addEventListener('pagehide',function(){if(draftNow)draftNow()});
 (function(){var last=0;document.addEventListener('touchend',function(e){var now=Date.now();if(now-last<320&&!(e.target.closest&&e.target.closest('input,textarea,select,button,a')))e.preventDefault();last=now},{passive:false});
  document.addEventListener('dblclick',function(e){e.preventDefault()},{passive:false});
