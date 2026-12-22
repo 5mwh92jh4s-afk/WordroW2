@@ -1,4 +1,4 @@
-WORDROW — CLOUDFLARE WORKERS MULTIPLAYER (build v6)
+WORDROW — CLOUDFLARE WORKERS MULTIPLAYER (build v7)
 
 Multiplayer: one Cloudflare Durable Object per four-letter room. The server
 owns the game: it only moves everyone to the next step (words -> story ->
@@ -14,7 +14,7 @@ Import a repository). Deploy command: npx wrangler deploy
 Uploading files to GitHub only updates the live game if the Worker is
 connected to this repo. Check after every change:
 
-  /api/ping        must show "version":"v6"
+  /api/ping        must show "version":"v7"
 
 AI JUDGE
 The judge asks Cloudflare Workers AI and Pollinations at the same time and
@@ -41,9 +41,14 @@ LEAVING
 - While writing, each device saves its draft on the server every few seconds.
   If a player leaves or loses connection, their latest draft still appears
   on the results screen.
-- Nobody waits forever: a player offline for 30 s while everyone else has
-  sent their story gets their draft sent; offline for 45 s while everyone
-  else has chosen words, they are dropped from the game.
+- Each device sends a small heartbeat every 5 s. No heartbeat for 20 s
+  means the connection is lost (phones often keep a dead connection open).
+- A player who loses connection can come back and carry on, as long as the
+  game is still on the same step.
+- Nobody waits forever: once everyone else has finished the step, an
+  offline player gets 30 more seconds. Then, while writing, their latest
+  draft is sent for them; while choosing words, they are dropped and told
+  the game went on without them (they cannot join the writing step).
 
 STORIES THAT BREAK THE RULES
 - When time runs out, stories are sent as they are, even if too long or
