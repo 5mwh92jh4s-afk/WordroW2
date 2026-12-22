@@ -1,4 +1,4 @@
-WORDROW — CLOUDFLARE WORKERS MULTIPLAYER (build v5)
+WORDROW — CLOUDFLARE WORKERS MULTIPLAYER (build v6)
 
 Multiplayer: one Cloudflare Durable Object per four-letter room. The server
 owns the game: it only moves everyone to the next step (words -> story ->
@@ -14,7 +14,7 @@ Import a repository). Deploy command: npx wrangler deploy
 Uploading files to GitHub only updates the live game if the Worker is
 connected to this repo. Check after every change:
 
-  /api/ping        must show "version":"v5"
+  /api/ping        must show "version":"v6"
 
 AI JUDGE
 The judge asks Cloudflare Workers AI and Pollinations at the same time and
@@ -38,8 +38,24 @@ LEAVING
 - Host leaves the lobby: the game ends for everyone.
 - During a game: the player is removed and nobody waits for them. If only
   one player would be left, the game ends and is deleted.
-- If the writing time runs out, unsent stories are sent automatically;
-  a player who has gone silent gets an empty story 20 s after the deadline.
+- While writing, each device saves its draft on the server every few seconds.
+  If a player leaves or loses connection, their latest draft still appears
+  on the results screen.
+- Nobody waits forever: a player offline for 30 s while everyone else has
+  sent their story gets their draft sent; offline for 45 s while everyone
+  else has chosen words, they are dropped from the game.
+
+STORIES THAT BREAK THE RULES
+- When time runs out, stories are sent as they are, even if too long or
+  missing a required word. They are shown at the end marked "Not valid"
+  with the reason, and cannot win.
+- Required words count in any form (andare: va, andiamo, andarono, andrei...).
+- The judge scores humour, originality and whether the story holds together.
+
+SPELL CHECK
+- Words typed for another player are checked against a word list
+  (loaded from cdn.jsdelivr.net). Unknown words are flagged, with a
+  suggestion, but can still be kept. Capitalised words (names) are skipped.
 
 ROOMS
 - Each device remembers its game until "Leave game" is pressed or the game
