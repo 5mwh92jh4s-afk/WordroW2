@@ -19,7 +19,7 @@ export default {
     return res;
   }
 };
-const VERSION = 'v6';
+const VERSION = 'v7';
 
 /* ===================== AI judge =====================
    Every provider is asked at the same time and the first reply that contains
@@ -169,8 +169,12 @@ const ROOM_TTL = 6 * 60 * 60 * 1000;     // idle rooms disappear after 6 hours
 const END_GRACE = 30 * 60 * 1000;        // finished games disappear 30 minutes after the verdict
 const STORY_GRACE = 15 * 1000;           // after the writing deadline, wait this long for late stories
 const BONUS = 15 * 1000;                 // extra time at the end for games of 3+ minutes
-const OFFLINE_WORDS = 45 * 1000;         // offline this long while everyone else has chosen words: dropped
-const OFFLINE_STORY = 30 * 1000;         // offline this long while everyone else has sent a story: draft is used
+// A player whose connection drops is given OFFLINE_WAIT to come back, counted from
+// whichever happens later: their disconnection, or everyone else finishing the step.
+// Until then they can simply carry on. After it, while choosing words they are
+// dropped from the game; while writing, their latest draft is sent for them.
+const OFFLINE_WAIT = 30 * 1000;
+const HEARTBEAT_GONE = 20 * 1000;        // no heartbeat for this long: the connection is treated as lost
 
 const clamp = (x, lo, hi, d) => { x = Math.round(+x); return isFinite(x) ? Math.min(hi, Math.max(lo, x)) : d; };
 const str = (x, n) => typeof x === 'string' ? x.slice(0, n) : '';
@@ -197,6 +201,9 @@ export class RoomHub {
     this.ctx = ctx;
     this.env = env;
     this.s = undefined;
+    // Heartbeat: browsers send "ping" every few seconds to check that the connection
+    // is really alive (a phone waking up can hold a dead one). Answered without waking the room.
+    try { ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong')); } catch { }
   }
 
   async load() {
@@ -217,6 +224,8 @@ export class RoomHub {
     if (s.phase === 'story') next = Math.min(next, s.deadline + STORY_GRACE);
     const stall = this.stallAt();
     if (stall) next = Math.min(next, stall);
+    // while players are still choosing or writing, look in every 10 s for lost connections
+    else if (this.pending().length) next = Math.min(next, Date.now() + 10000);
     await this.ctx.storage.put('state', s);
     await this.ctx.storage.setAlarm(Math.max(Date.now() + 500, next));
   }
@@ -240,16 +249,16 @@ export class RoomHub {
     const now = Date.now();
 
     let s = await this.load();
-    if (s && (s.v !== 6 || now >= (s.expireAt || 0))) { await this.wipe(); s = null; }
+    if (s && (s.v !== 7 || now >= (s.expireAt || 0))) { await this.wipe(); s = null; }
 
     if (mode === 'create') {
       if (s && s.creator !== key) return this.refuse('taken', 'That code is in use.');
       if (!s) {
         await this.wipe(); // also drops data left by older versions
         this.s = s = {
-          v: 6, creator: key, hostId: key, created: now, last: now,
+          v: 7, creator: key, hostId: key, created: now, last: now,
           phase: 'lobby', cfg: { n: 5, m: 20, tm: 300, lang: 'en' }, players: {},
-          order: null, start: null, left: {}, off: {}, words: {}, stories: {}, drafts: {}, assign: {}, verdict: null
+          order: null, start: null, left: {}, seen: {}, dropped: {}, progressAt: 0, words: {}, stories: {}, drafts: {}, assign: {}, verdict: null
         };
         await this.save();
       }
@@ -259,9 +268,10 @@ export class RoomHub {
 
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1]);
-    pair[1].serializeAttachment({ pid: key });
+    pair[1].serializeAttachment({ pid: key, at: now });
     pair[1].send(JSON.stringify(this.view(key)));
-    if (s.off[key]) { delete s.off[key]; await this.save(); }
+    s.seen[key] = now;
+    await this.save();
     this.broadcast(); // online dots
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
@@ -278,11 +288,32 @@ export class RoomHub {
     return (s.order || []).filter(p => !s.left[p.id] ||
       (s.left[p.id] === 'story' && ((s.stories[p.id] && s.stories[p.id].st.trim()) || (s.drafts[p.id] && s.drafts[p.id].st.trim()))));
   }
-  connectedIds(except) {
-    const ids = new Set();
+  // A player counts as connected while one of their connections has answered a
+  // heartbeat recently. A phone that loses signal often leaves a connection that
+  // still looks open, so an open connection alone is not enough.
+  sockets(except) {
+    const now = Date.now(), out = [];
     for (const ws of this.ctx.getWebSockets()) {
       if (ws === except) continue;
-      try { const a = ws.deserializeAttachment(); if (a && a.pid) ids.add(a.pid); } catch { }
+      try {
+        const a = ws.deserializeAttachment() || {};
+        if (!a.pid) continue;
+        let beat = 0;
+        try { const t = this.ctx.getWebSocketAutoResponseTimestamp(ws); if (t) beat = +t; } catch { }
+        out.push({ ws, pid: a.pid, last: Math.max(beat, a.at || 0) });
+      } catch { }
+    }
+    return out;
+  }
+  lastSeen(pid, except) {
+    let t = (this.s.seen && this.s.seen[pid]) || 0;
+    for (const x of this.sockets(except)) if (x.pid === pid) t = Math.max(t, x.last);
+    return t;
+  }
+  connectedIds(except) {
+    const ids = new Set(), now = Date.now();
+    for (const x of this.sockets(except)) {
+      if (now - Math.max(x.last, (this.s.seen && this.s.seen[x.pid]) || 0) < HEARTBEAT_GONE) ids.add(x.pid);
     }
     return ids;
   }
@@ -295,16 +326,20 @@ export class RoomHub {
   // When the remaining players we wait for are all offline, the time to stop waiting.
   stallAt() {
     const s = this.s, wait = this.pending();
-    if (!wait.length || !wait.every(p => s.off[p.id])) return 0;
-    const t = Math.max(...wait.map(p => s.off[p.id]));
-    return t + (s.phase === 'words' ? OFFLINE_WORDS : OFFLINE_STORY);
+    if (!wait.length) return 0;
+    const online = this.connectedIds();
+    if (wait.some(p => online.has(p.id))) return 0;
+    // the clock starts when the player was last heard from, or when everyone else
+    // finished, whichever is later
+    const t = Math.max(s.progressAt || 0, ...wait.map(p => this.lastSeen(p.id) + HEARTBEAT_GONE));
+    return t + OFFLINE_WAIT;
   }
   resolveStall(now) {
     const s = this.s, at = this.stallAt();
     if (!at || now < at) return false;
     const wait = this.pending();
     if (s.phase === 'words') {
-      for (const p of wait) s.left[p.id] = 'words';
+      for (const p of wait) { s.left[p.id] = 'words'; s.dropped[p.id] = 1; }
       if (this.active().length < 2) { s.ended = 'notEnough'; s.deleteNow = true; return true; }
     } else if (s.phase === 'story') {
       for (const p of wait) s.stories[p.id] = { ...(s.drafts[p.id] || { st: '', forms: {} }), auto: true };
@@ -319,7 +354,7 @@ export class RoomHub {
     const v = {
       type: 'state', now: Date.now(), phase: s.phase, ended: s.ended || '', hostId: s.hostId,
       cfg: s.cfg, start: s.order ? s.start : null, verdict: s.verdict || null,
-      inGame: !!(s.order && s.order.some(p => p.id === pid)), left: !!s.left[pid],
+      inGame: !!(s.order && s.order.some(p => p.id === pid)), left: !!s.left[pid], dropped: !!(s.dropped && s.dropped[pid]),
       judge: (act.find(p => online.has(p.id)) || act[0] || {}).id || null
     };
     if (s.phase === 'lobby') {
@@ -381,6 +416,7 @@ export class RoomHub {
       return true;
     }
     if (!s.order.some(p => p.id === pid) || s.left[pid]) return false;
+    s.progressAt = Date.now();
     s.left[pid] = s.phase; // remembers whether they left while writing (their draft is kept)
     const left = this.active().length;
     if (s.verdict) { if (left <= 1) s.deleteNow = true; return true; } // results already shown; the last viewer keeps them
@@ -424,6 +460,7 @@ export class RoomHub {
         const ws = a.ws.map(w => str(String(w), 24).trim()).filter(Boolean);
         if (ws.length !== s.start.n || a.ws.length !== s.start.n) return false;
         s.words[pid] = ws;
+        s.progressAt = now;
         this.advance();
         return true;
       }
@@ -436,6 +473,7 @@ export class RoomHub {
         if (s.phase !== 'story' || !isActive() || s.stories[pid]) return false;
         // Kept as written, even if too long or missing words: the judge marks it invalid.
         s.stories[pid] = { st: str(a.st, 3000).trim(), forms: cleanForms(a.forms, s.start.n), auto: !!a.auto };
+        s.progressAt = now;
         this.advance();
         return true;
       }
@@ -472,7 +510,7 @@ export class RoomHub {
     const s = await this.load();
     const ack = JSON.stringify({ type: 'ack', aid: String(packet.aid || '') });
     if (!s || !pid) { try { ws.send(ack); ws.send(JSON.stringify({ type: 'error', code: 'notfound' })); } catch { } return; }
-    if (s.off[pid]) delete s.off[pid];
+    s.seen[pid] = Date.now();
     const changed = this.apply(pid, packet.a);
     // The new state goes out before the acknowledgement, so a player never
     // sees their screen step back while waiting for it.
@@ -497,6 +535,7 @@ export class RoomHub {
       for (const ws of this.ctx.getWebSockets()) { try { ws.close(1000, 'ended'); } catch { } }
       return;
     }
+    if (this.pending().length) this.broadcast(); // keeps the "offline" marks on waiting screens current
     await this.save();
   }
 
@@ -506,10 +545,9 @@ export class RoomHub {
     try { ws.close(); } catch { }
     const s = await this.load();
     if (!s || !pid) return;
-    if (!this.connectedIds(ws).has(pid)) {
-      s.off[pid] = Date.now();
-      await this.save(); // sets the alarm if everyone else is now waiting on this player
-    }
+    s.seen[pid] = Math.max(this.lastSeen(pid, ws), s.seen[pid] || 0);
+    if (!this.connectedIds(ws).has(pid)) s.seen[pid] = Math.min(s.seen[pid], Date.now() - HEARTBEAT_GONE); // gone now
+    await this.save(); // sets the alarm if everyone else is now waiting on this player
     this.broadcast(); // online dots
   }
 
