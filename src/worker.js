@@ -19,7 +19,7 @@ export default {
     return res;
   }
 };
-const VERSION = 'v7';
+const VERSION = 'v8';
 
 /* ===================== AI judge =====================
    Every provider is asked at the same time and the first reply that contains
@@ -182,7 +182,7 @@ function cleanCfg(a) {
   const n = clamp(a.n, 1, 15, 5);
   const m = clamp(a.m, 1, 150, 20);
   let tm = clamp(a.tm, 60, 1800, 300); tm -= tm % 60;
-  return { n, m: Math.max(m, n), tm, lang: a.lang === 'it' ? 'it' : 'en' };
+  return { n, m: Math.max(m, n), tm, lang: ['it', 'de'].includes(a.lang) ? a.lang : 'en' };
 }
 // Word forms the writer's device matched with AI help: {wordIndex: "form in story"}.
 function cleanForms(f, n) {
