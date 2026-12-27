@@ -1,4 +1,4 @@
-WORDROW — CLOUDFLARE WORKERS MULTIPLAYER (build v7)
+WORDROW — CLOUDFLARE WORKERS MULTIPLAYER (build v8)
 
 Multiplayer: one Cloudflare Durable Object per four-letter room. The server
 owns the game: it only moves everyone to the next step (words -> story ->
@@ -14,7 +14,7 @@ Import a repository). Deploy command: npx wrangler deploy
 Uploading files to GitHub only updates the live game if the Worker is
 connected to this repo. Check after every change:
 
-  /api/ping        must show "version":"v7"
+  /api/ping        must show "version":"v8"
 
 AI JUDGE
 The judge asks Cloudflare Workers AI and Pollinations at the same time and
@@ -57,12 +57,21 @@ STORIES THAT BREAK THE RULES
 - Required words count in any form (andare: va, andiamo, andarono, andrei...).
 - The judge scores humour, originality and whether the story holds together.
 
-SPELL CHECK
-- Words typed for another player are checked against a word list
-  (loaded from cdn.jsdelivr.net). Unknown words are flagged, with a
-  suggestion, but can still be kept. Capitalised words (names) are skipped.
+LANGUAGES
+- English, Italian and German (menus, word matching, spelling, grammar, judge).
 
-ROOMS
-- Each device remembers its game until "Leave game" is pressed or the game
-  ends. Leave game also clears cookies and saved data on that device.
-- Rooms expire: 30 min after the verdict, 6 h when idle.
+SPELL CHECK AND GRAMMAR
+- Words typed for another player are checked against the LibreOffice
+  dictionaries for Italian and German (all word forms, compound words) and
+  a full word list for English, loaded from cdn.jsdelivr.net. Unknown words
+  are flagged with a suggestion, but can still be kept. Capitalised words
+  (names) are skipped.
+- While writing, mistakes are underlined in red: spelling straight away,
+  grammar a few seconds after typing stops, using the free LanguageTool
+  service (api.languagetool.org; the story text is sent there to be
+  checked). Suggested fixes can be applied with one tap.
+- The judge does not take points off for a few mistakes.
+
+RANDOM WORDS
+- The dice button suggests a random noun, verb or adjective in the game
+  language, chosen to make funny stories. Tap Add to keep it.
